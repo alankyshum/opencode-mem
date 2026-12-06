@@ -11,7 +11,7 @@ import { awaitCaptureDrain, performAutoCapture } from "./capture/auto-capture.js
 import { CaptureEvidenceRecorder } from "./capture/capture-evidence.js";
 import { performUserProfileLearning } from "./profile/user-memory-learning.js";
 import { userPromptManager } from "./profile/user-prompt/user-prompt-manager.js";
-import { startWebServer, WebServer } from "./server/web-server.js";
+import { startWebServer, type WebServerLease } from "./server/web-server.js";
 import type { ProviderDirectoryEntry } from "./server/api-handlers.js";
 import { ensureTursoReady } from "./storage/turso/ready.js";
 import { tursoConnectionManager } from "./storage/turso/connection-manager.js";
@@ -390,7 +390,7 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
   const { startAutoUpdate } = await import("./shared/auto-update.js");
   startAutoUpdate(ctx, CONFIG.autoUpdate);
   const tags = getTags(directory);
-  let webServer: WebServer | null = null;
+  let webServer: WebServerLease | null = null;
   // One idle debounce timer per session: a new idle for the same session resets
   // its own timer, but must never cancel another session's pending capture
   // (starving a finished session's summary forever once no further idle

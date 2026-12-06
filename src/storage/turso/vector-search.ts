@@ -106,7 +106,8 @@ export class TursoVectorSearch {
     queryVector: Float32Array,
     containerTag: string,
     limit: number,
-    queryText?: string
+    queryText?: string,
+    createdAfter?: number
   ): Promise<SearchResult[]> {
     const db = await tursoConnectionManager.getConnection(shard.dbPath);
     await this.prepareShardDb(db);
@@ -115,9 +116,23 @@ export class TursoVectorSearch {
     // content+tags+keyword candidates can merge before hybrid re-rank.
     const k = Math.max(limit * 2, 32);
 
-    const contentResults = await this.exactScanKind(db, queryJson, k, containerTag, "vector");
-    const tagsResults = await this.exactScanKind(db, queryJson, k, containerTag, "tags_vector");
-    const keywordScores = await this.keywordScores(db, queryText, containerTag, k);
+    const contentResults = await this.exactScanKind(
+      db,
+      queryJson,
+      k,
+      containerTag,
+      "vector",
+      createdAfter
+    );
+    const tagsResults = await this.exactScanKind(
+      db,
+      queryJson,
+      k,
+      containerTag,
+      "tags_vector",
+      createdAfter
+    );
+    const keywordScores = await this.keywordScores(db, queryText, containerTag, k, createdAfter);
 
     const candidateIds = new Set<string>();
     for (const result of contentResults) candidateIds.add(result.id);
@@ -146,6 +161,7 @@ export class TursoVectorSearch {
              git_repo_url, is_pinned, session_id
       FROM memories
       WHERE id IN (${placeholders}) AND ${ACTIVE_MEMORY_SQL}
+        ${createdAfter === undefined ? "" : "AND created_at > ?"}
     `
         : `
       SELECT id, content, tags, created_at, metadata, container_tag,
@@ -153,8 +169,11 @@ export class TursoVectorSearch {
              git_repo_url, is_pinned, session_id
       FROM memories
       WHERE id IN (${placeholders}) AND container_tag = ? AND ${ACTIVE_MEMORY_SQL}
+        ${createdAfter === undefined ? "" : "AND created_at > ?"}
     `,
-      containerTag === "" ? ids : [...ids, containerTag]
+      containerTag === ""
+        ? [...ids, ...(createdAfter === undefined ? [] : [createdAfter])]
+        : [...ids, containerTag, ...(createdAfter === undefined ? [] : [createdAfter])]
     );
 
     const queryWords = tokenizeQueryText(queryText);
@@ -226,7 +245,8 @@ export class TursoVectorSearch {
     db: TursoDb,
     queryText: string | undefined,
     containerTag: string,
-    limit: number
+    limit: number,
+    createdAfter?: number
   ): Promise<Map<string, number>> {
     const tokens = tokenizeQueryText(queryText);
     if (tokens.length === 0) return new Map();
@@ -242,10 +262,12 @@ export class TursoVectorSearch {
           SELECT id, ${index} AS token_index FROM (
             SELECT id FROM memories
             WHERE ${ACTIVE_MEMORY_SQL}
+              ${createdAfter === undefined ? "" : "AND created_at > ?"}
               AND (content LIKE ? ESCAPE '\\' OR IFNULL(tags, '') LIKE ? ESCAPE '\\')
             LIMIT ?
           )
         `);
+        if (createdAfter !== undefined) args.push(createdAfter);
         args.push(pattern, pattern, limit);
       } else {
         selects.push(`
@@ -253,11 +275,14 @@ export class TursoVectorSearch {
             SELECT id FROM memories
             WHERE container_tag = ?
               AND ${ACTIVE_MEMORY_SQL}
+              ${createdAfter === undefined ? "" : "AND created_at > ?"}
               AND (content LIKE ? ESCAPE '\\' OR IFNULL(tags, '') LIKE ? ESCAPE '\\')
             LIMIT ?
           )
         `);
-        args.push(containerTag, pattern, pattern, limit);
+        args.push(containerTag);
+        if (createdAfter !== undefined) args.push(createdAfter);
+        args.push(pattern, pattern, limit);
       }
     }
 
@@ -328,7 +353,8 @@ export class TursoVectorSearch {
     queryJson: string,
     k: number,
     containerTag: string,
-    columnName: string
+    columnName: string,
+    createdAfter?: number
   ): Promise<Array<{ id: string; dist: number }>> {
     const rows = await db.all(
       containerTag === ""
@@ -336,6 +362,7 @@ export class TursoVectorSearch {
         SELECT m.id AS id, vector_distance_cos(m.${columnName}, vector32(?)) AS dist
         FROM memories m
         WHERE m.${columnName} IS NOT NULL AND ${ACTIVE_MEMORY_ALIAS_SQL}
+          ${createdAfter === undefined ? "" : "AND m.created_at > ?"}
         ORDER BY dist ASC
         LIMIT ?
       `
@@ -344,10 +371,13 @@ export class TursoVectorSearch {
         FROM memories m
         WHERE m.${columnName} IS NOT NULL AND m.container_tag = ?
           AND ${ACTIVE_MEMORY_ALIAS_SQL}
+          ${createdAfter === undefined ? "" : "AND m.created_at > ?"}
         ORDER BY dist ASC
         LIMIT ?
       `,
-      containerTag === "" ? [queryJson, k] : [queryJson, containerTag, k]
+      containerTag === ""
+        ? [queryJson, ...(createdAfter === undefined ? [] : [createdAfter]), k]
+        : [queryJson, containerTag, ...(createdAfter === undefined ? [] : [createdAfter]), k]
     );
 
     return rows.map((row) => ({
@@ -362,13 +392,21 @@ export class TursoVectorSearch {
     containerTag: string,
     limit: number,
     similarityThreshold: number,
-    queryText?: string
+    queryText?: string,
+    createdAfter?: number
   ): Promise<{ results: SearchResult[]; warnings: string[] }> {
     const shardErrors: Array<{ shardId: number; error: string }> = [];
 
     const shardPromises = shards.map(async (shard) => {
       try {
-        return await this.searchInShard(shard, queryVector, containerTag, limit, queryText);
+        return await this.searchInShard(
+          shard,
+          queryVector,
+          containerTag,
+          limit,
+          queryText,
+          createdAfter
+        );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         log("Shard search error", { shardId: shard.id, error: message });

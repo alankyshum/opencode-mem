@@ -30,6 +30,7 @@ const memoryInput = {
     type: { type: "string" },
     memoryId: { type: "string" },
     limit: { type: "number" },
+    since: { type: "string" },
     scope: { type: "string", enum: ["project", "all-projects"] },
     fromPath: { type: "string" },
     fromHash: { type: "string" },

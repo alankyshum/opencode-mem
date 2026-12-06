@@ -10,6 +10,7 @@ import { getOrCreateAuthToken, isAuthorizedApiRequest } from "./auth-token.js";
 import { WebAuth } from "./web-auth.js";
 import { CONFIG } from "../config.js";
 import { resolveNodeHttpIdleTimeoutMs } from "../shared/request-timeouts.js";
+import { parseSince } from "../shared/since.js";
 import {
   handleListTags,
   handleSetTagLabel,
@@ -235,14 +236,11 @@ const __dirname = dirname(__filename);
  */
 export function nextFallbackPort(
   currentPort: number,
-  failedTakeovers: number,
-  maxFallbackPort: number,
-  minFailedTakeovers: number = MIN_FAILED_TAKEOVERS
+  _failedTakeovers: number,
+  _maxFallbackPort: number,
+  _minFailedTakeovers: number = MIN_FAILED_TAKEOVERS
 ): number {
-  if (failedTakeovers < minFailedTakeovers || currentPort >= maxFallbackPort) {
-    return currentPort;
-  }
-  return currentPort + 1;
+  return currentPort;
 }
 
 interface WebServerConfig {
@@ -276,11 +274,11 @@ export class WebServer {
     this.maxFallbackPort = config.port + 10;
   }
 
-  setOnTakeoverCallback(callback: () => Promise<void>): void {
+  setOnTakeoverCallback(callback: (() => Promise<void>) | null): void {
     this.onTakeoverCallback = callback;
   }
 
-  setOnPortsExhaustedCallback(callback: () => void): void {
+  setOnPortsExhaustedCallback(callback: (() => void) | null): void {
     this.onPortsExhaustedCallback = callback;
   }
 
@@ -343,7 +341,7 @@ export class WebServer {
         this.stopHealthCheckLoop();
         await this.attemptTakeover();
       }
-    }, 30_000);
+    }, 10_000);
     this.healthCheckInterval.unref?.();
   }
 
@@ -367,33 +365,9 @@ export class WebServer {
       return;
     }
 
-    // Windows can leave an orphaned LISTEN socket in the TCP table after a
-    // crash: the port refuses to bind (EADDRINUSE) yet nothing answers HTTP,
-    // so repeated takeovers fail forever. After a few consecutive failures,
-    // fall back to a free neighbor port instead of looping.
-    this.takeoverFailures += 1;
-    const nextPort = nextFallbackPort(
-      this.config.port,
-      this.takeoverFailures,
-      this.maxFallbackPort
-    );
-    if (nextPort !== this.config.port) {
-      this.takeoverFailures = 0;
-      log("Web server port held by a non-responsive process; falling back to next port", {
-        previousPort: this.config.port,
-        newPort: nextPort,
-      });
-      this.config.port = nextPort;
-    } else if (
-      this.config.port >= this.maxFallbackPort &&
-      this.takeoverFailures >= MIN_FAILED_TAKEOVERS
-    ) {
-      // Every candidate port is held by a non-responsive process. Stop the
-      // health loop instead of retrying every five seconds forever.
-      this.stopHealthCheckLoop();
-      this.notifyPortsExhausted();
-      return;
-    }
+    // The configured port is stable infrastructure. A transient slow health
+    // response must not make clients converge on different neighboring ports.
+    this.takeoverFailures = 0;
 
     try {
       // Reset startPromise so _start() can run again
@@ -468,7 +442,7 @@ export class WebServer {
       const response = await fetch(`${this.getUrl()}${endpoint}`, {
         method: "GET",
         headers,
-        signal: AbortSignal.timeout(2000),
+        signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) return false;
       // Fallback spans 10 neighbor ports; any 2xx from an unrelated local
@@ -561,13 +535,14 @@ export class WebServer {
         return this.jsonResponse(result);
       }
 
-      if (path === "/api/v2/memories" && method === "GET") {
+      if ((path === "/api/v2/memories" || path === "/api/memories") && method === "GET") {
         const tags = url.searchParams.getAll("tag").filter(Boolean);
         const tag = tags.length === 0 ? undefined : tags.length === 1 ? tags[0] : tags;
         const page = parseInt(url.searchParams.get("page") || "1");
         const pageSize = parseInt(url.searchParams.get("pageSize") || "20");
         const includePrompts = url.searchParams.get("includePrompts") !== "false";
-        const result = await handleListMemories(tag, page, pageSize, includePrompts);
+        const createdAfter = parseSince(url.searchParams.get("since"));
+        const result = await handleListMemories(tag, page, pageSize, includePrompts, createdAfter);
         return this.jsonResponse(result);
       }
 
@@ -630,7 +605,7 @@ export class WebServer {
         return this.jsonResponse(result);
       }
 
-      if (path === "/api/v2/search" && method === "GET") {
+      if ((path === "/api/v2/search" || path === "/api/search") && method === "GET") {
         const query = url.searchParams.get("q");
         const tags = url.searchParams.getAll("tag").filter(Boolean);
         const tag = tags.length === 0 ? undefined : tags.length === 1 ? tags[0] : tags;
@@ -641,7 +616,8 @@ export class WebServer {
           return this.jsonResponse({ success: false, error: "query parameter required" });
         }
 
-        const result = await handleSearch(query, tag, page, pageSize);
+        const createdAfter = parseSince(url.searchParams.get("since"));
+        const result = await handleSearch(query, tag, page, pageSize, createdAfter);
         return this.jsonResponse(result);
       }
 
@@ -891,12 +867,13 @@ export class WebServer {
 
       return new Response("Not Found", { status: 404 });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       return this.jsonResponse(
         {
           success: false,
-          error: String(error),
+          error: message,
         },
-        500
+        message.startsWith("Invalid since value:") ? 400 : 500
       );
     }
   }
@@ -1005,8 +982,99 @@ export class WebServer {
   }
 }
 
-export async function startWebServer(config: WebServerConfig): Promise<WebServer> {
-  const server = new WebServer(config);
-  await server.start();
-  return server;
+const PROCESS_WEB_SERVER_KEY = Symbol.for("opencode-mem.web-server.state");
+
+type ProcessWebServerState = {
+  server: WebServer;
+  startPromise: Promise<void>;
+  references: number;
+  coordinator: WebServerLease | null;
+  leases: Set<WebServerLease>;
+};
+
+export class WebServerLease {
+  private stopped = false;
+  private onTakeoverCallback: (() => Promise<void>) | null = null;
+  private onPortsExhaustedCallback: (() => void) | null = null;
+
+  constructor(private readonly state: ProcessWebServerState) {}
+
+  setOnTakeoverCallback(callback: (() => Promise<void>) | null): void {
+    this.onTakeoverCallback = callback;
+    if (this.state.coordinator === this) this.state.server.setOnTakeoverCallback(callback);
+  }
+
+  setOnPortsExhaustedCallback(callback: (() => void) | null): void {
+    this.onPortsExhaustedCallback = callback;
+    if (this.state.coordinator === this) this.state.server.setOnPortsExhaustedCallback(callback);
+  }
+
+  isRunning(): boolean {
+    return this.state.server.isRunning();
+  }
+
+  isServerOwner(): boolean {
+    return this.state.coordinator === this && this.state.server.isServerOwner();
+  }
+
+  getUrl(): string {
+    return this.state.server.getUrl();
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.state.references -= 1;
+    this.state.leases.delete(this);
+    if (this.state.coordinator === this) {
+      this.state.coordinator = this.state.leases.values().next().value ?? null;
+      this.state.server.setOnTakeoverCallback(this.state.coordinator?.onTakeoverCallback ?? null);
+      this.state.server.setOnPortsExhaustedCallback(
+        this.state.coordinator?.onPortsExhaustedCallback ?? null
+      );
+    }
+    if (this.state.references !== 0) return;
+
+    const processState = globalThis as typeof globalThis & {
+      [PROCESS_WEB_SERVER_KEY]?: ProcessWebServerState;
+    };
+    if (processState[PROCESS_WEB_SERVER_KEY] === this.state) {
+      delete processState[PROCESS_WEB_SERVER_KEY];
+    }
+    await this.state.server.stop();
+  }
+}
+
+export async function startWebServer(config: WebServerConfig): Promise<WebServerLease> {
+  const processState = globalThis as typeof globalThis & {
+    [PROCESS_WEB_SERVER_KEY]?: ProcessWebServerState;
+  };
+  let state = processState[PROCESS_WEB_SERVER_KEY];
+  if (!state) {
+    const server = new WebServer(config);
+    state = {
+      server,
+      startPromise: server.start(),
+      references: 0,
+      coordinator: null,
+      leases: new Set(),
+    };
+    processState[PROCESS_WEB_SERVER_KEY] = state;
+  }
+
+  state.references += 1;
+  try {
+    await state.startPromise;
+  } catch (error) {
+    state.references -= 1;
+    if (state.references === 0 && processState[PROCESS_WEB_SERVER_KEY] === state) {
+      delete processState[PROCESS_WEB_SERVER_KEY];
+    }
+    throw error;
+  }
+
+  const lease = new WebServerLease(state);
+  state.leases.add(lease);
+  if (!state.coordinator) state.coordinator = lease;
+  return lease;
 }

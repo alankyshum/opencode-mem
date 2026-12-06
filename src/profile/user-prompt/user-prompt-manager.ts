@@ -514,23 +514,36 @@ export class UserPromptManager {
     return row ? this.rowToPrompt(row) : null;
   }
 
-  async getCapturedPrompts(projectPath?: string): Promise<UserPrompt[]> {
+  async getCapturedPrompts(
+    projectPath?: string,
+    createdAfter?: number,
+    limit?: number
+  ): Promise<UserPrompt[]> {
     const db = await this.ready();
-    const rows = projectPath
-      ? await db.all(
-          `SELECT * FROM user_prompts
-           WHERE captured = 1 AND REPLACE(project_path, '\\', '/') = ?
-           ORDER BY created_at DESC`,
-          [projectPath.replace(/\\/g, "/")]
-        )
-      : await db.all(`SELECT * FROM user_prompts WHERE captured = 1 ORDER BY created_at DESC`);
+    const conditions = ["captured = 1"];
+    const params: SqlValue[] = [];
+    if (projectPath) {
+      conditions.push(`REPLACE(project_path, '\\', '/') = ?`);
+      params.push(projectPath.replace(/\\/g, "/"));
+    }
+    if (createdAfter !== undefined) {
+      conditions.push("created_at > ?");
+      params.push(createdAfter);
+    }
+    const sqlLimit = limit === undefined ? "" : " LIMIT ?";
+    if (limit !== undefined) params.push(limit);
+    const rows = await db.all(
+      `SELECT * FROM user_prompts WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC${sqlLimit}`,
+      params
+    );
     return rows.map((row) => this.rowToPrompt(row));
   }
 
   async searchPrompts(
     query: string,
     projectPath?: string,
-    limit: number = 20
+    limit: number = 20,
+    createdAfter?: number
   ): Promise<UserPrompt[]> {
     const db = await this.ready();
     const params: SqlValue[] = [`%${query}%`];
@@ -538,6 +551,10 @@ export class UserPromptManager {
     if (projectPath) {
       sql += ` AND REPLACE(project_path, '\\', '/') = ?`;
       params.push(projectPath.replace(/\\/g, "/"));
+    }
+    if (createdAfter !== undefined) {
+      sql += ` AND created_at > ?`;
+      params.push(createdAfter);
     }
     sql += ` ORDER BY created_at DESC LIMIT ?`;
     params.push(limit);

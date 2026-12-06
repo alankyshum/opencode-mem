@@ -46,16 +46,12 @@ describe("web server health check", () => {
     }
   });
 
-  it("falls back to the next port only after repeated failed takeovers", () => {
+  it("keeps the configured port stable", () => {
     expect(nextFallbackPort(4747, 0, 4757)).toBe(4747);
-    expect(nextFallbackPort(4747, 2, 4757)).toBe(4747);
-    expect(nextFallbackPort(4747, 3, 4757)).toBe(4748);
-    expect(nextFallbackPort(4748, 3, 4757)).toBe(4749);
-    expect(nextFallbackPort(4757, 3, 4757)).toBe(4757);
-    expect(nextFallbackPort(4757, 99, 4757)).toBe(4757);
+    expect(nextFallbackPort(4747, 3, 4757)).toBe(4747);
   });
 
-  it("becomes owner on a neighbor port after repeated failed takeovers", async () => {
+  it("remains on the configured port while it is occupied", async () => {
     // Fixed ports below Linux's default ephemeral range (32768–60999) so a
     // busy full-suite run cannot transiently hold the neighbor via outbound
     // connections and flake the takeover bind (see #436).
@@ -91,12 +87,9 @@ describe("web server health check", () => {
       expect(server.getUrl()).toBe("http://127.0.0.1:28747");
 
       await attemptTakeover();
-      expect(server.isServerOwner()).toBe(true);
-      expect(server.getUrl()).toBe("http://127.0.0.1:28748");
-      expect(takeoverCallbacks).toBe(1);
-
-      const response = await fetch(`${server.getUrl()}/api/v2/health`);
-      expect(response.status).toBe(200);
+      expect(server.isServerOwner()).toBe(false);
+      expect(server.getUrl()).toBe("http://127.0.0.1:28747");
+      expect(takeoverCallbacks).toBe(0);
 
       await server.stop();
     } finally {
@@ -147,7 +140,7 @@ describe("web server health check", () => {
     }
   });
 
-  it("enters a terminal state when every candidate port is unavailable", async () => {
+  it("keeps monitoring when every candidate port is unavailable", async () => {
     const occupy = createServer((_req, res) => {
       res.writeHead(200);
       res.end("occupied");
@@ -180,17 +173,16 @@ describe("web server health check", () => {
 
       await attemptTakeover();
 
-      // Third consecutive failure at the last candidate: terminal, loop stopped, one signal.
+      // The pinned port remains monitored instead of entering a terminal fallback state.
       await attemptTakeover();
       expect(server.isServerOwner()).toBe(false);
-      expect(exhaustedSignals).toBe(1);
+      expect(exhaustedSignals).toBe(0);
       expect(
         (server as unknown as { healthCheckInterval: NodeJS.Timeout | null }).healthCheckInterval
-      ).toBe(null);
+      ).not.toBe(null);
 
-      // No repeated signals on later attempts.
       await attemptTakeover();
-      expect(exhaustedSignals).toBe(1);
+      expect(exhaustedSignals).toBe(0);
 
       await server.stop();
     } finally {

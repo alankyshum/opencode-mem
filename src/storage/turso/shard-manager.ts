@@ -39,8 +39,13 @@ export class TursoShardManager {
   private metadataPath = "";
   private initPromise: Promise<void> | null = null;
   private readonly writeLocks = new Map<string, Promise<unknown>>();
+  private readonly shardInventoryCache = new Map<
+    string,
+    { expiresAt: number; shards: ShardInfo[] }
+  >();
 
   reset(): void {
+    this.shardInventoryCache.clear();
     this.metadataDb = null;
     this.initPromise = null;
     this.metadataPath = "";
@@ -145,6 +150,10 @@ export class TursoShardManager {
   }
 
   async getAllShards(scope: "user" | "project", scopeHash: string): Promise<ShardInfo[]> {
+    const cacheKey = `${scope}:${scopeHash}`;
+    const cached = this.shardInventoryCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.shards;
+
     const metadataDb = await this.ensureInitialized();
     const rows =
       scopeHash === ""
@@ -165,7 +174,12 @@ export class TursoShardManager {
             [scope, scopeHash]
           );
 
-    return rows.map((row) => this.rowToShardInfo(row));
+    const shards = rows.map((row) => this.rowToShardInfo(row));
+    this.shardInventoryCache.set(cacheKey, {
+      expiresAt: Date.now() + 5_000,
+      shards,
+    });
+    return shards;
   }
 
   async createShard(
@@ -173,6 +187,7 @@ export class TursoShardManager {
     scopeHash: string,
     shardIndex: number
   ): Promise<ShardInfo> {
+    this.shardInventoryCache.clear();
     const metadataDb = await this.ensureInitialized();
     const fullPath = this.getShardPath(scope, scopeHash, shardIndex);
     const storedPath = join(`${scope}s`, basename(fullPath)).replace(/\\/g, "/");
@@ -230,6 +245,7 @@ export class TursoShardManager {
     vectorCount: number,
     isActive: boolean
   ): Promise<ShardInfo> {
+    this.shardInventoryCache.clear();
     assertSafeScopeHash(scopeHash);
     const metadataDb = await this.ensureInitialized();
     const storedPath = join(`${scope}s`, basename(dbPath)).replace(/\\/g, "/");
@@ -315,6 +331,7 @@ export class TursoShardManager {
       vectorCount: Number(row.vector_count),
       isActive: Number(row.is_active) === 1,
       createdAt: Number(row.created_at),
+      lastMemoryAt: row.last_memory_at == null ? undefined : Number(row.last_memory_at),
     };
   }
 
@@ -445,8 +462,17 @@ export class TursoShardManager {
   }
 
   private async markShardReadOnly(shardId: number): Promise<void> {
+    this.shardInventoryCache.clear();
     const metadataDb = await this.ensureInitialized();
-    await metadataDb.run(`UPDATE shards SET is_active = 0 WHERE id = ?`, [shardId]);
+    const shard = await this.getShardById(shardId);
+    const shardDb = shard ? await tursoConnectionManager.getConnection(shard.dbPath) : null;
+    const latest = shardDb
+      ? await shardDb.get(`SELECT MAX(created_at) AS created_at FROM memories`)
+      : null;
+    await metadataDb.run(`UPDATE shards SET is_active = 0, last_memory_at = ? WHERE id = ?`, [
+      latest?.created_at == null ? null : Number(latest.created_at),
+      shardId,
+    ]);
   }
 
   async incrementVectorCount(shardId: number): Promise<void> {
@@ -522,6 +548,7 @@ export class TursoShardManager {
   }
 
   async deleteShard(shardId: number): Promise<void> {
+    this.shardInventoryCache.clear();
     const metadataDb = await this.ensureInitialized();
     const row = await metadataDb.get(`SELECT * FROM shards WHERE id = ?`, [shardId]);
 
@@ -549,6 +576,7 @@ export class TursoShardManager {
     reason: string,
     archivePathOverride?: string
   ): Promise<string | null> {
+    this.shardInventoryCache.clear();
     const metadataDb = await this.ensureInitialized();
     const row = await metadataDb.get(`SELECT * FROM shards WHERE id = ?`, [shardId]);
     if (!row) return null;
@@ -588,6 +616,7 @@ export class TursoShardManager {
     vectorCount: number,
     isActive: boolean
   ): Promise<ShardInfo> {
+    this.shardInventoryCache.clear();
     assertSafeScopeHash(newScopeHash);
     const metadataDb = await this.ensureInitialized();
     const row = await metadataDb.get(`SELECT * FROM shards WHERE id = ?`, [shardId]);

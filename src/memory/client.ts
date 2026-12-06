@@ -132,7 +132,7 @@ export class LocalMemoryClient {
     query: string,
     containerTag: string,
     scope: MemoryScope = "project",
-    options: { limit?: number; similarityThreshold?: number } = {}
+    options: { limit?: number; similarityThreshold?: number; createdAfter?: number } = {}
   ) {
     try {
       await this.initialize();
@@ -158,7 +158,8 @@ export class LocalMemoryClient {
         scope === "all-projects" ? "" : containerTag,
         limit,
         similarityThreshold,
-        query
+        query,
+        options.createdAfter
       );
 
       return {

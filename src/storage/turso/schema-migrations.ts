@@ -200,6 +200,11 @@ export const METADATA_DB_MIGRATIONS: SchemaMigration[] = [
       },
     ],
   },
+  {
+    version: 3,
+    description: "Track the newest memory in each shard for cutoff indexing",
+    statements: [{ sql: `ALTER TABLE shards ADD COLUMN last_memory_at INTEGER` }],
+  },
 ];
 
 export const USER_PROMPTS_MIGRATIONS: SchemaMigration[] = [

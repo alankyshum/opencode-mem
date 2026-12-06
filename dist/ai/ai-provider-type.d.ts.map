@@ -1,0 +1,1 @@
+{"version":3,"file":"ai-provider-type.d.ts","sourceRoot":"","sources":["../../src/ai/ai-provider-type.ts"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,sBAAsB,EAAE,MAAM,8BAA8B,CAAC;AAE3E,iEAAiE;AACjE,MAAM,MAAM,oBAAoB,GAAG,aAAa,GAAG,kBAAkB,GAAG,WAAW,GAAG,SAAS,CAAC;AAEhG;;;GAGG;AACH,MAAM,MAAM,cAAc,GAAG,sBAAsB,GAAG,oBAAoB,GAAG,CAAC,MAAM,GAAG,EAAE,CAAC,CAAC"}

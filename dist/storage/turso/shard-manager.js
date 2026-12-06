@@ -439,6 +439,7 @@ export class TursoShardManager {
         await metadataDb.run(`DELETE FROM shards WHERE id = ?`, [shardId]);
     }
     async archiveShard(shardId, reason, archivePathOverride) {
+        this.shardInventoryCache.clear();
         const metadataDb = await this.ensureInitialized();
         const row = await metadataDb.get(`SELECT * FROM shards WHERE id = ?`, [shardId]);
         if (!row)
@@ -470,6 +471,7 @@ export class TursoShardManager {
      * Caller must close the DB connection and rename the file before calling this.
      */
     async reassignShardScope(shardId, newScopeHash, newDbPath, vectorCount, isActive) {
+        this.shardInventoryCache.clear();
         assertSafeScopeHash(newScopeHash);
         const metadataDb = await this.ensureInitialized();
         const row = await metadataDb.get(`SELECT * FROM shards WHERE id = ?`, [shardId]);

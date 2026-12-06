@@ -4,10 +4,7 @@ import { tursoVectorSearch } from "../storage/turso/vector-search.js";
 import { tursoConnectionManager } from "../storage/turso/connection-manager.js";
 import { ensureTursoReady } from "../storage/turso/ready.js";
 import { formatTagsForEmbedding } from "../storage/turso/vector-utils.js";
-import {
-  extractScopeFromContainerTag,
-  tryExtractScopeFromContainerTag,
-} from "../memory/memory-scope.js";
+import { extractScopeFromContainerTag } from "../memory/memory-scope.js";
 import { log } from "../shared/logger.js";
 import { CONFIG } from "../config.js";
 import {
@@ -83,6 +80,7 @@ interface PaginatedResponse<T> {
   page: number;
   pageSize: number;
   totalPages: number;
+  shardsRead?: number;
 }
 
 function safeToISOString(timestamp: any): string {
@@ -117,7 +115,8 @@ function extractScopeFromTag(tag: string): { scope: "user" | "project"; hash: st
 
 function getProjectPathFromTag(tag: string): Promise<string | undefined> {
   return (async () => {
-    const shards = await getAllMemoryShards();
+    const { scope, hash } = extractScopeFromTag(tag);
+    const shards = await tursoShardManager.getAllShards(scope, hash);
     for (const shard of shards) {
       const db = await tursoConnectionManager.getConnection(shard.dbPath);
       const tags = await tursoVectorSearch.getDistinctTags(db);
@@ -245,7 +244,8 @@ export async function handleListMemories(
   tag?: string | string[],
   page: number = 1,
   pageSize: number = 20,
-  includePrompts: boolean = true
+  includePrompts: boolean = true,
+  createdAfter?: number
 ): Promise<ApiResponse<PaginatedResponse<Memory | any>>> {
   try {
     await ensureTursoReady();
@@ -256,8 +256,10 @@ export async function handleListMemories(
       .filter(Boolean);
     const allMemories: any[] = [];
     const seenIds = new Set<string>();
+    let shardsRead = 0;
+    const candidateLimit = Math.max(1, page) * Math.max(1, pageSize) * 2;
 
-    async function pushUnique(memories: any[]) {
+    function pushUnique(memories: any[]) {
       for (const memory of memories) {
         const id = String(memory.id);
         if (seenIds.has(id)) continue;
@@ -266,31 +268,38 @@ export async function handleListMemories(
       }
     }
 
+    const eligible = (shards: ShardInfo[]) =>
+      createdAfter === undefined
+        ? shards
+        : shards.filter(
+            (shard) =>
+              shard.isActive ||
+              shard.lastMemoryAt === undefined ||
+              shard.lastMemoryAt >= createdAfter
+          );
+
     if (filterTags.length > 0) {
       for (const filterTag of filterTags) {
         const { scope: tagScope, hash } = extractScopeFromTag(filterTag);
-        const shards = await tursoShardManager.getAllShards(tagScope, hash);
+        const shards = eligible(await tursoShardManager.getAllShards(tagScope, hash));
         for (const shard of shards) {
           const db = await tursoConnectionManager.getConnection(shard.dbPath);
-          const memories = await tursoVectorSearch.listMemories(db, filterTag, 10000);
-          await pushUnique(memories);
+          shardsRead += 1;
+          pushUnique(
+            await tursoVectorSearch.listMemories(db, filterTag, candidateLimit, { createdAfter })
+          );
         }
       }
     } else {
-      // Iterate both project- and user-scoped shards. Previously this only
-      // walked project shards, which silently hid user-scope memories from the
-      // listing endpoint (Web UI navigation, /api/v2/memories without a tag
-      // filter, …). User-scope memories still showed up in /api/v2/search and
-      // /api/v2/stats `byType`, but were invisible in /api/v2/stats `byScope` and
-      // unbrowseable in the UI — a confusing UX gap. The filter keeps the
-      // defense-in-depth check on container_tag, just widens it to both
-      // canonical scope markers.
       const projectShards = await tursoShardManager.getAllShards("project", "");
       const userShards = await tursoShardManager.getAllShards("user", "");
-      for (const shard of [...projectShards, ...userShards]) {
+      for (const shard of eligible([...projectShards, ...userShards])) {
         const db = await tursoConnectionManager.getConnection(shard.dbPath);
-        const memories = await tursoVectorSearch.getAllMemories(db);
-        await pushUnique(
+        shardsRead += 1;
+        const memories = await tursoVectorSearch.listMemories(db, "", candidateLimit, {
+          createdAfter,
+        });
+        pushUnique(
           memories.filter(
             (m: any) =>
               m.container_tag?.includes("_project_") || m.container_tag?.includes("_user_")
@@ -325,12 +334,20 @@ export async function handleListMemories(
     if (includePrompts) {
       const promptById = new Map<string, any>();
       if (filterTags.length === 0) {
-        const prompts = await userPromptManager.getCapturedPrompts(undefined);
+        const prompts = await userPromptManager.getCapturedPrompts(
+          undefined,
+          createdAfter,
+          candidateLimit
+        );
         for (const p of prompts) promptById.set(p.id, p);
       } else {
         for (const filterTag of filterTags) {
           const projectPath = await getProjectPathFromTag(filterTag);
-          const prompts = await userPromptManager.getCapturedPrompts(projectPath);
+          const prompts = await userPromptManager.getCapturedPrompts(
+            projectPath,
+            createdAfter,
+            candidateLimit
+          );
           for (const p of prompts) promptById.set(p.id, p);
         }
       }
@@ -440,7 +457,7 @@ export async function handleListMemories(
       }
     });
 
-    return { success: true, data: { items, total, page, pageSize, totalPages } };
+    return { success: true, data: { items, total, page, pageSize, totalPages, shardsRead } };
   } catch (error) {
     log("handleListMemories: error", { error: String(error) });
     return { success: false, error: String(error) };
@@ -785,7 +802,8 @@ export async function handleSearch(
   query: string,
   tag?: string | string[],
   page: number = 1,
-  pageSize: number = 20
+  pageSize: number = 20,
+  createdAfter?: number
 ): Promise<ApiResponse<PaginatedResponse<SearchResultItem>>> {
   try {
     if (!query) return { success: false, error: "query is required" };
@@ -794,22 +812,36 @@ export async function handleSearch(
     const queryVector = await embeddingService.embedWithTimeout(query, { task: "query" });
     const memoryResults: any[] = [];
     let promptResults: any[] = [];
+    let shardsRead = 0;
+    const eligible = (shards: ShardInfo[]) =>
+      createdAfter === undefined
+        ? shards
+        : shards.filter(
+            (shard) =>
+              shard.isActive ||
+              shard.lastMemoryAt === undefined ||
+              shard.lastMemoryAt >= createdAfter
+          );
     const filterTags = (Array.isArray(tag) ? tag : tag ? [tag] : [])
       .map((t) => t.trim())
       .filter(Boolean);
+    const candidateLimit = Math.max(1, page) * Math.max(1, pageSize) * 2;
     if (filterTags.length > 0) {
       const seenMemoryKeys = new Set<string>();
       const promptById = new Map<string, any>();
       for (const filterTag of filterTags) {
         const { scope, hash } = extractScopeFromTag(filterTag);
-        const shards = await tursoShardManager.getAllShards(scope, hash);
+        const shards = eligible(await tursoShardManager.getAllShards(scope, hash));
         for (const shard of shards) {
           try {
+            shardsRead += 1;
             const results = await tursoVectorSearch.searchInShard(
               shard,
               queryVector,
               filterTag,
-              pageSize * 2
+              candidateLimit,
+              query,
+              createdAfter
             );
             for (const result of results) {
               const key = String(result.id ?? `${result.memory}:${result.similarity}`);
@@ -822,43 +854,38 @@ export async function handleSearch(
           }
         }
         const projectPath = await getProjectPathFromTag(filterTag);
-        const prompts = await userPromptManager.searchPrompts(query, projectPath, pageSize * 2);
+        const prompts = await userPromptManager.searchPrompts(
+          query,
+          projectPath,
+          candidateLimit,
+          createdAfter
+        );
         for (const prompt of prompts) promptById.set(prompt.id, prompt);
       }
       promptResults = [...promptById.values()];
     } else {
-      const allShards = await getAllMemoryShards();
-      const uniqueTags = new Set<string>();
-      for (const shard of allShards) {
-        const db = await tursoConnectionManager.getConnection(shard.dbPath);
-        const tags = await tursoVectorSearch.getDistinctTags(db);
-        for (const t of tags) {
-          if (t.container_tag) uniqueTags.add(String(t.container_tag));
+      for (const shard of eligible(await getAllMemoryShards())) {
+        try {
+          shardsRead += 1;
+          const results = await tursoVectorSearch.searchInShard(
+            shard,
+            queryVector,
+            "",
+            candidateLimit,
+            query,
+            createdAfter
+          );
+          memoryResults.push(...results);
+        } catch (error) {
+          log("Shard search error", { shardId: shard.id, error: String(error) });
         }
       }
-      for (const containerTag of uniqueTags) {
-        const parsed = tryExtractScopeFromContainerTag(containerTag);
-        if (!parsed) {
-          log("Skipping invalid container_tag during global search", { containerTag });
-          continue;
-        }
-        const { scope, hash } = parsed;
-        const shards = await tursoShardManager.getAllShards(scope, hash);
-        for (const shard of shards) {
-          try {
-            const results = await tursoVectorSearch.searchInShard(
-              shard,
-              queryVector,
-              containerTag,
-              pageSize
-            );
-            memoryResults.push(...results);
-          } catch (error) {
-            log("Shard search error", { shardId: shard.id, error: String(error) });
-          }
-        }
-      }
-      promptResults = await userPromptManager.searchPrompts(query, undefined, pageSize * 2);
+      promptResults = await userPromptManager.searchPrompts(
+        query,
+        undefined,
+        candidateLimit,
+        createdAfter
+      );
     }
 
     const formattedPrompts: FormattedPrompt[] = promptResults.map((p) => ({
@@ -967,7 +994,10 @@ export async function handleSearch(
       }
     }
 
-    return { success: true, data: { items: paginatedResults, total, page, pageSize, totalPages } };
+    return {
+      success: true,
+      data: { items: paginatedResults, total, page, pageSize, totalPages, shardsRead },
+    };
   } catch (error) {
     log("handleSearch: error", { error: String(error) });
     return { success: false, error: String(error) };

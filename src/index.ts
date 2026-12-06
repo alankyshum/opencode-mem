@@ -20,6 +20,7 @@ import { WebAuth } from "./server/web-auth.js";
 
 import { isConfigured, CONFIG, initConfig } from "./config.js";
 import { log } from "./shared/logger.js";
+import { parseSince } from "./shared/since.js";
 import type { MemoryType } from "./types/index.js";
 import { getLanguageName } from "./shared/language-detector.js";
 import { filterInjectedParts } from "./capture/injected-prompt-filter.js";
@@ -964,6 +965,7 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
         type?: MemoryType;
         memoryId?: string;
         limit?: number;
+        since?: string;
         scope?: MemoryScope;
         fromPath?: string;
         fromHash?: string;
@@ -1022,7 +1024,7 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
                 {
                   command: "search",
                   description: `Search memories via keywords (MATCH USER LANGUAGE: ${langName})`,
-                  args: ["query"],
+                  args: ["query", "since?", "limit?"],
                 },
                 {
                   command: "profile",
@@ -1030,7 +1032,11 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
                     "View user profile or save an explicit preference (provide content to write)",
                   args: ["content?"],
                 },
-                { command: "list", description: "List recent memories", args: ["limit?"] },
+                {
+                  command: "list",
+                  description: "List recent memories",
+                  args: ["limit?", "since?"],
+                },
                 { command: "forget", description: "Remove memory", args: ["memoryId"] },
                 {
                   command: "list-shards",
@@ -1087,10 +1093,12 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
 
           case "search": {
             if (!args.query) return JSON.stringify({ success: false, error: "query required" });
+            const createdAfter = parseSince(args.since);
             const searchRes = await memoryClient.searchMemories(
               args.query,
               tags.project.tag,
-              args.scope ?? CONFIG.memory.defaultScope
+              args.scope ?? CONFIG.memory.defaultScope,
+              { createdAfter, limit: args.limit }
             );
             if (!searchRes.success)
               return JSON.stringify({ success: false, error: searchRes.error });
@@ -1218,7 +1226,8 @@ export async function startMemoryRuntime(ctx: MemoryRuntimeHost): Promise<Memory
             const listRes = await memoryClient.listMemories(
               tags.project.tag,
               args.limit || 20,
-              args.scope ?? CONFIG.memory.defaultScope
+              args.scope ?? CONFIG.memory.defaultScope,
+              { createdAfter: parseSince(args.since) }
             );
             if (!listRes.success) return JSON.stringify({ success: false, error: listRes.error });
             return JSON.stringify({

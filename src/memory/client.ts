@@ -132,18 +132,28 @@ export class LocalMemoryClient {
     query: string,
     containerTag: string,
     scope: MemoryScope = "project",
-    options: { limit?: number; similarityThreshold?: number } = {}
+    options: { limit?: number; similarityThreshold?: number; createdAfter?: number } = {}
   ) {
     try {
       await this.initialize();
 
       const queryVector = await embeddingService.embedWithTimeout(query, { task: "query" });
       const resolved = resolveScopeValue(scope, containerTag);
-      const shards = (
+      const resolvedShards = (
         await Promise.all(
           resolved.map((ref) => tursoShardManager.getAllShards(ref.scope, ref.hash))
         )
       ).flat();
+      const createdAfter = options.createdAfter;
+      const shards =
+        createdAfter === undefined
+          ? resolvedShards
+          : resolvedShards.filter(
+              (shard) =>
+                shard.isActive ||
+                shard.lastMemoryAt === undefined ||
+                shard.lastMemoryAt >= createdAfter
+            );
 
       if (shards.length === 0) {
         return { success: true as const, results: [], total: 0, timing: 0 };
@@ -158,7 +168,8 @@ export class LocalMemoryClient {
         scope === "all-projects" ? "" : containerTag,
         limit,
         similarityThreshold,
-        query
+        query,
+        options.createdAfter
       );
 
       return {
@@ -505,11 +516,21 @@ export class LocalMemoryClient {
       await this.initialize();
 
       const resolved = resolveScopeValue(scope, containerTag);
-      const shards = (
+      const resolvedShards = (
         await Promise.all(
           resolved.map((ref) => tursoShardManager.getAllShards(ref.scope, ref.hash))
         )
       ).flat();
+      const createdAfter = filters.createdAfter;
+      const shards =
+        createdAfter === undefined
+          ? resolvedShards
+          : resolvedShards.filter(
+              (shard) =>
+                shard.isActive ||
+                shard.lastMemoryAt === undefined ||
+                shard.lastMemoryAt >= createdAfter
+            );
 
       if (shards.length === 0) {
         return {

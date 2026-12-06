@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { connect } from "@tursodatabase/database";
 import { cleanupTursoTestDirectory } from "./turso-test-utils.js";
 import {
   applySchemaMigrations,
+  METADATA_DB_MIGRATIONS,
   USER_PROMPTS_MIGRATIONS,
 } from "../../src/storage/turso/schema-migrations.js";
 import { TursoDb } from "../../src/storage/turso/turso-db.js";
@@ -48,6 +49,50 @@ describe("schema migrations", () => {
     expect(await db.get("SELECT COUNT(*) AS n FROM pending_capture_evidence")).toMatchObject({
       n: 0,
     });
+    await db.close();
+  });
+
+  it("adds last_memory_at when metadata v3 runs on a pre-migrated schema", async () => {
+    baseDir = mkdtempSync(join(tmpdir(), "schema-meta-v3-"));
+    const dbPath = join(baseDir, "metadata.db");
+    const native = await connect(dbPath);
+    const db = new TursoDb(native);
+
+    await applySchemaMigrations(db, METADATA_DB_MIGRATIONS.slice(0, 2), {
+      dbPath,
+      label: "metadata-v2",
+    });
+    await db.run("ALTER TABLE shards ADD COLUMN last_memory_at INTEGER");
+    const shardPath = join("projects", "project_a_shard_0.db");
+    mkdirSync(join(baseDir, "projects"));
+    const shardNative = await connect(join(baseDir, shardPath));
+    const shardDb = new TursoDb(shardNative);
+    await shardDb.run("CREATE TABLE memories (created_at INTEGER)");
+    await shardDb.run("INSERT INTO memories (created_at) VALUES (?)", [1234]);
+    await shardDb.close();
+    await db.run(
+      `INSERT INTO shards (scope, scope_hash, shard_index, db_path, is_active, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      ["project", "aaaaaaaaaaaaaaaa", 0, shardPath, 0, 1]
+    );
+    const { CONFIG } = await import("../../src/config.js");
+    const originalStoragePath = CONFIG.storagePath;
+    CONFIG.storagePath = baseDir;
+
+    const version = await applySchemaMigrations(db, METADATA_DB_MIGRATIONS, {
+      dbPath,
+      label: "metadata-v3",
+    });
+    expect(version).toBe(3);
+    expect(
+      (await db.all<{ name?: string }>("PRAGMA table_info(shards)")).filter(
+        (row) => row.name === "last_memory_at"
+      )
+    ).toHaveLength(1);
+    expect(await db.get("SELECT last_memory_at FROM shards")).toMatchObject({
+      last_memory_at: 1234,
+    });
+    CONFIG.storagePath = originalStoragePath;
     await db.close();
   });
 

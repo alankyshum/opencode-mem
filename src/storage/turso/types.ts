@@ -7,6 +7,7 @@ export interface ShardInfo {
   vectorCount: number;
   isActive: boolean;
   createdAt: number;
+  lastMemoryAt?: number;
 }
 
 export interface MemoryRecord {

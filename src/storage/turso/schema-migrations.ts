@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, renameSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type { TursoDb } from "./turso-db.js";
 import { log } from "../../shared/logger.js";
 import { withSqliteFileLockRetry, copySqliteDatabase } from "./sqlite-handle-release.js";
@@ -199,6 +199,47 @@ export const METADATA_DB_MIGRATIONS: SchemaMigration[] = [
         `,
       },
     ],
+  },
+  {
+    version: 3,
+    description: "Track the newest memory in each shard for cutoff indexing",
+    statements: [],
+    after: async (db) => {
+      const columns = await db.all<{ name?: string }>(`PRAGMA table_info(shards)`);
+      if (!columns.some((row) => row.name === "last_memory_at")) {
+        await db.run(`ALTER TABLE shards ADD COLUMN last_memory_at INTEGER`);
+      }
+
+      const [{ CONFIG }, { tursoConnectionManager }] = await Promise.all([
+        import("../../config.js"),
+        import("./connection-manager.js"),
+      ]);
+      const inactive = await db.all<{ id: number; db_path?: string }>(
+        `SELECT id, db_path FROM shards WHERE is_active = 0 AND last_memory_at IS NULL`
+      );
+      for (const shard of inactive) {
+        if (!shard.db_path) continue;
+        try {
+          const shardDb = await tursoConnectionManager.getConnection(
+            join(CONFIG.storagePath, String(shard.db_path))
+          );
+          const latest = await shardDb.get<{ created_at?: number }>(
+            `SELECT MAX(created_at) AS created_at FROM memories`
+          );
+          if (latest?.created_at != null) {
+            await db.run(`UPDATE shards SET last_memory_at = ? WHERE id = ?`, [
+              Number(latest.created_at),
+              Number(shard.id),
+            ]);
+          }
+        } catch (error) {
+          log("Metadata migration could not backfill shard cutoff", {
+            shardId: shard.id,
+            error: String(error),
+          });
+        }
+      }
+    },
   },
 ];
 

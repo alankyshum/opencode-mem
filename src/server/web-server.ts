@@ -10,6 +10,7 @@ import { getOrCreateAuthToken, isAuthorizedApiRequest } from "./auth-token.js";
 import { WebAuth } from "./web-auth.js";
 import { CONFIG } from "../config.js";
 import { resolveNodeHttpIdleTimeoutMs } from "../shared/request-timeouts.js";
+import { parseSince } from "../shared/since.js";
 import {
   handleListTags,
   handleSetTagLabel,
@@ -561,13 +562,14 @@ export class WebServer {
         return this.jsonResponse(result);
       }
 
-      if (path === "/api/v2/memories" && method === "GET") {
+      if ((path === "/api/v2/memories" || path === "/api/memories") && method === "GET") {
         const tags = url.searchParams.getAll("tag").filter(Boolean);
         const tag = tags.length === 0 ? undefined : tags.length === 1 ? tags[0] : tags;
         const page = parseInt(url.searchParams.get("page") || "1");
         const pageSize = parseInt(url.searchParams.get("pageSize") || "20");
         const includePrompts = url.searchParams.get("includePrompts") !== "false";
-        const result = await handleListMemories(tag, page, pageSize, includePrompts);
+        const createdAfter = parseSince(url.searchParams.get("since"));
+        const result = await handleListMemories(tag, page, pageSize, includePrompts, createdAfter);
         return this.jsonResponse(result);
       }
 
@@ -630,7 +632,7 @@ export class WebServer {
         return this.jsonResponse(result);
       }
 
-      if (path === "/api/v2/search" && method === "GET") {
+      if ((path === "/api/v2/search" || path === "/api/search") && method === "GET") {
         const query = url.searchParams.get("q");
         const tags = url.searchParams.getAll("tag").filter(Boolean);
         const tag = tags.length === 0 ? undefined : tags.length === 1 ? tags[0] : tags;
@@ -641,7 +643,8 @@ export class WebServer {
           return this.jsonResponse({ success: false, error: "query parameter required" });
         }
 
-        const result = await handleSearch(query, tag, page, pageSize);
+        const createdAfter = parseSince(url.searchParams.get("since"));
+        const result = await handleSearch(query, tag, page, pageSize, createdAfter);
         return this.jsonResponse(result);
       }
 
@@ -891,12 +894,13 @@ export class WebServer {
 
       return new Response("Not Found", { status: 404 });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       return this.jsonResponse(
         {
           success: false,
-          error: String(error),
+          error: message,
         },
-        500
+        message.startsWith("Invalid since value:") ? 400 : 500
       );
     }
   }

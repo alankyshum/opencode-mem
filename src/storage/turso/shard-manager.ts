@@ -396,6 +396,7 @@ export class TursoShardManager {
 
     const metadataDb = await this.ensureInitialized();
     await metadataDb.run(`UPDATE shards SET vector_count = ? WHERE id = ?`, [count, shard.id]);
+    this.shardInventoryCache.clear();
     return { ...shard, vectorCount: count };
   }
 
@@ -480,6 +481,7 @@ export class TursoShardManager {
     await metadataDb.run(`UPDATE shards SET vector_count = vector_count + 1 WHERE id = ?`, [
       shardId,
     ]);
+    this.shardInventoryCache.clear();
   }
 
   async decrementVectorCount(shardId: number): Promise<void> {
@@ -488,6 +490,7 @@ export class TursoShardManager {
       `UPDATE shards SET vector_count = vector_count - 1 WHERE id = ? AND vector_count > 0`,
       [shardId]
     );
+    this.shardInventoryCache.clear();
   }
 
   async setVectorCount(shardId: number, count: number): Promise<void> {
@@ -496,6 +499,7 @@ export class TursoShardManager {
     }
     const metadataDb = await this.ensureInitialized();
     await metadataDb.run(`UPDATE shards SET vector_count = ? WHERE id = ?`, [count, shardId]);
+    this.shardInventoryCache.clear();
   }
 
   async getShardById(shardId: number): Promise<ShardInfo | null> {

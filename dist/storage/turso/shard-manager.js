@@ -300,6 +300,7 @@ export class TursoShardManager {
         }
         const metadataDb = await this.ensureInitialized();
         await metadataDb.run(`UPDATE shards SET vector_count = ? WHERE id = ?`, [count, shard.id]);
+        this.shardInventoryCache.clear();
         return { ...shard, vectorCount: count };
     }
     async isShardValid(shard) {
@@ -368,10 +369,12 @@ export class TursoShardManager {
         await metadataDb.run(`UPDATE shards SET vector_count = vector_count + 1 WHERE id = ?`, [
             shardId,
         ]);
+        this.shardInventoryCache.clear();
     }
     async decrementVectorCount(shardId) {
         const metadataDb = await this.ensureInitialized();
         await metadataDb.run(`UPDATE shards SET vector_count = vector_count - 1 WHERE id = ? AND vector_count > 0`, [shardId]);
+        this.shardInventoryCache.clear();
     }
     async setVectorCount(shardId, count) {
         if (!Number.isInteger(count) || count < 0) {
@@ -379,6 +382,7 @@ export class TursoShardManager {
         }
         const metadataDb = await this.ensureInitialized();
         await metadataDb.run(`UPDATE shards SET vector_count = ? WHERE id = ?`, [count, shardId]);
+        this.shardInventoryCache.clear();
     }
     async getShardById(shardId) {
         const metadataDb = await this.ensureInitialized();
